@@ -28,7 +28,7 @@ harness = false
 default = ["gpui-pre"]
 # The default engine, Zed's GPUI through the `gpui-pre` crates. Turn default
 # features off and enable `gpui-fast` instead to build without it.
-gpui-pre = ["dep:gpui"]
+gpui-pre = ["dep:gpui", "gpui-fast?/windows-manifest-provided-by-host"]
 gpui-fast = ["dep:gpui-fast"]
 decimal = ["dep:rust_decimal"]
 test-support = ["gpui?/test-support", "gpui-fast?/test-support", "dep:image"]
@@ -78,7 +78,7 @@ jiff = { version = "1.0", features = ["js"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 raw-window-handle.workspace = true
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", features = ["NSAccessibility", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", features = ["NSAccessibility", "NSEvent", "NSView", "NSWindow", "NSWorkspace"] }
 objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSString"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -94,14 +94,13 @@ ashpd = { version = "0.13", default-features = false, features = ["async-io", "s
 criterion = "0.8"
 gpui-base = { path = ".", features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support", "bench-support"] }
-gpui-fast = { workspace = true, features = ["test-support", "bench-support"] }
+gpui-fast = { workspace = true, features = ["test-support", "windows-manifest-provided-by-host", "bench-support"] }
 gpui_platform = { workspace = true, features = ["bench-support", "multithreaded", "x11"] }
 gpui-fast-platform = { workspace = true, features = ["bench-support", "multithreaded", "x11"] }
 # Same minor version as `gpui`'s own, so the crate is shared instead of
 # compiled twice: the test-support image helpers build `Frame`s.
 image = "0.25"
 indoc = "2"
-reqwest_client.workspace = true
 
 [lints]
 workspace = true

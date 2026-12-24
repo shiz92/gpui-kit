@@ -221,6 +221,35 @@ Otherwise it cancels the previous overlay request and inline suggestion and
 closes code actions before requesting completions. Late results cannot reopen
 suggestions after editing, moving the caret, dismissing, or losing focus.
 
+## Snippets in completions
+
+A completion item with `insert_text_format` set to `InsertTextFormat::SNIPPET`
+is inserted as an [LSP snippet](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#snippet_syntax):
+
+```rust
+CompletionItem {
+    label: "clamp".into(),
+    text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+        range, // The word before the caret.
+        new_text: "clamp(${1:min}, ${2:max})$0".into(),
+    })),
+    insert_text_format: Some(InsertTextFormat::SNIPPET),
+    ..Default::default()
+}
+```
+
+Accepting it inserts `clamp(min, max)` with `min` selected. Tab goes to the next
+stop and Shift+Tab back to the previous one, `$0` is the last, and a number used
+in several places is edited in all of them at once. Reaching the last stop,
+pressing Escape, or moving the caret out of the stops ends the snippet, and Tab
+indents again. An open completion menu takes Tab first, and inline suggestions
+wait until the snippet has ended.
+
+A snippet accepted inside a stop goes back to the outer one when it is done.
+Further lines take the indent of the current line, unless `insert_text_mode` is
+`AS_IS`. `${1|one,two|}` inserts its first choice without a menu, and transforms
+are not applied. In such an item, write `\$` for a plain dollar sign.
+
 ## Hover from the keyboard
 
 `ShowHover` asks the `HoverProvider` about the caret and opens the same hover
@@ -241,6 +270,133 @@ The popover opens without the mouse delay and is anchored to the word at the
 caret, or to the range the provider returns. Escape, editing, moving the caret
 and losing focus close it; a late answer is dropped once any of those happened.
 Disabled editors, editors without a provider, and IME preedit issue no request.
+
+## Signature help
+
+A `SignatureHelpProvider` on `Lsp::signature_help_provider` shows the signature
+of the call the caret is in, above the caret, with the parameter being typed
+highlighted. It is the editor's counterpart of the LSP
+`textDocument/signatureHelp` request.
+
+```rust
+use gpui_kit::component::input::SignatureHelpProvider;
+
+struct Signatures;
+
+impl SignatureHelpProvider for Signatures {
+    fn signature_help(
+        &self,
+        text: &Rope,
+        offset: usize,
+        context: lsp_types::SignatureHelpContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Option<lsp_types::SignatureHelp>>> {
+        // Ask the language server about the call around `offset`.
+    }
+
+    // Opt in to opening it while typing, with the server's trigger and
+    // retrigger characters.
+    fn is_signature_help_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
+        new_text == "(" || new_text == ","
+    }
+}
+
+editor.update(cx, |state, _| {
+    state.lsp_mut().signature_help_provider = Some(Rc::new(Signatures));
+});
+```
+
+Typing opens it only when `is_signature_help_trigger` says so, and the default
+says no. `ShowSignatureHelp`, or `show_signature_help`, opens it from the
+keyboard; like `ShowHover`, it has **no default shortcut**.
+
+While it is open, every edit and caret move asks the provider again, with
+`is_retrigger` set and the answer on screen as `active_signature_help`. An
+answer of `None`, or one with no signatures, closes it, so the provider decides
+when the caret has left the call. Escape and losing focus close it too; with a
+completion menu open, Escape closes the menu first. Disabled editors, editors
+without a provider, and IME preedit issue no request.
+
+The answer's active signature is shown, with its active parameter highlighted
+for both simple and offset labels, and the parameter's and the signature's
+documentation drawn as Markdown, as hover content is. An active parameter past
+the last parameter highlights nothing. When an answer has several signatures,
+Up/Down while the help is open switch between them, as do Alt+Up/Alt+Down or the
+`SignatureHelpPrevious` / `SignatureHelpNext` actions that the
+popover arrows dispatch. Switching is local and does not ask the provider
+again.
+
+## Rename
+
+A `RenameProvider` on `Lsp::rename_provider` renames the symbol at the caret. It
+is the editor's counterpart of the LSP `textDocument/rename` request.
+
+```rust
+use gpui_kit::component::input::{Rename, RenameProvider};
+
+struct Names;
+
+impl RenameProvider for Names {
+    fn rename(
+        &self,
+        text: &Rope,
+        offset: usize,
+        new_name: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<lsp_types::TextEdit>>> {
+        // Ask the language server to rename the symbol at `offset`.
+    }
+}
+
+editor.update(cx, |state, _| {
+    state.lsp_mut().rename_provider = Some(Rc::new(Names));
+});
+
+// Like `ShowHover`, it has no default shortcut.
+cx.bind_keys([KeyBinding::new("f2", Rename, Some("Input && mode == editor"))]);
+```
+
+`Rename`, or `rename` on the editor state, opens a field at the symbol with its
+name selected. Enter applies the edits in one undo step and leaves the caret
+after the new name, or after the whole replacement when an edit rewrites more.
+Escape and an empty or unchanged name close the field and leave this document
+unchanged. So do moving the focus away, scrolling or folding the caret out of
+view, and moving it off the symbol.
+
+The symbol is the word at the caret. Implement `prepare_rename`, the LSP
+`textDocument/prepareRename` request, to answer with another range or another
+name to start from. `None`, an error, or a range that is empty or does not touch
+the caret shows a message instead of the field.
+
+An error from `rename` is shown under the field, which stays open to correct the
+name. Edits that overlap, or none of which touches the symbol, are refused in
+the same way. An answer that arrives after the text, the name or the provider
+changed is dropped.
+
+Offsets are UTF-8 bytes and the columns of a position count characters, so
+convert the UTF-16 columns of a language server. The editor is being updated
+when it calls a provider: read or update it only from the returned task.
+
+The edits are of the editor's own text. A language server answers with a
+`WorkspaceEdit`: check its URI, its version and the confirmations it asks for,
+and return the edits of this document. If the rename changes other files, the
+provider applies those edits itself, from the returned task, or returns an error
+if it does not support them.
+
+Change the other files as the last step before the task returns, after
+everything that can fail or wait. The task is dropped when the text or the typed
+name changes and when the field closes, so a provider that awaits between files
+can stop halfway. When `set_value` or an IME that is still composing changes the
+name, the task goes on and its answer is discarded. The two parts are not atomic:
+if the text or the name changes or the field closes right then, or the returned
+edits are refused, the other files have changed and this document has not. Undo
+in the editor restores only its own document.
+
+Disabled and readonly editors, editors without a provider, and IME preedit issue
+no request. Neither does an editor without `set_overlay_action_handler`, as the
+unstyled `Editor` of `gpui_base` by itself.
 
 ## Keyboard shortcuts and column selection
 
@@ -284,6 +440,13 @@ modifiers after any keyboard remapping.
 The editor has a built-in search panel. Press `Ctrl-F` (Windows/Linux) or
 `Cmd-F` (macOS) while the editor is focused to open it. `Enter` jumps to the
 next match, `Shift+Enter` to the previous one, `Escape` closes the panel.
+
+`Alt-R` (Windows/Linux) or `Cmd-Option-R` (macOS), like the last toggle in the
+search field, reads the query as a regular expression in the syntax of the
+[`regex`](https://docs.rs/regex) crate. This is off by default. `^` and `$`
+match at every line unless the pattern sets other flags, and matches of no characters are left out. A pattern that
+is not valid matches nothing and marks the field. Replacements stay literal:
+`$1` inserts `$1`.
 
 ```rust
 // Open the find panel programmatically
@@ -336,6 +499,15 @@ let matcher = &editor.read(cx).search_session().matcher;
 let label = matcher.label();
 let count = matcher.len();
 let current = matcher.current(); // None without matches
+
+// Search for a regular expression instead
+editor.update(cx, |state, cx| {
+    state.set_search_regex(true, cx);
+    state.set_search_query(r"fn \w+\(", true, cx);
+});
+
+// True while the pattern is not valid, for example half typed
+let invalid = editor.read(cx).search_session().matcher.is_invalid();
 
 // Replace, when the editor is editable
 editor.update(cx, |state, cx| {

@@ -167,6 +167,26 @@ editor.update(cx, |state, cx| state.show_completions(window, cx));
 
 补全菜单已打开时，命令保留当前选择。否则，它会取消上一轮浮层请求和 inline suggestion，并关闭 code action 菜单，再请求补全。编辑、移动光标、关闭菜单或失去焦点后，迟到的结果不会重新打开补全。
 
+## 补全中的代码片段
+
+`insert_text_format` 为 `InsertTextFormat::SNIPPET` 的补全项，会按 [LSP 代码片段](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#snippet_syntax)插入：
+
+```rust
+CompletionItem {
+    label: "clamp".into(),
+    text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+        range, // 光标前的单词
+        new_text: "clamp(${1:min}, ${2:max})$0".into(),
+    })),
+    insert_text_format: Some(InsertTextFormat::SNIPPET),
+    ..Default::default()
+}
+```
+
+选中后插入的是 `clamp(min, max)`，并选中 `min`。按 Tab 跳到下一个位置，按 Shift+Tab 回到上一个，`$0` 是最后一个；同一个编号出现在多处时，各处一起编辑。到达最后一个位置、按 Escape，或把光标移出这些位置，代码片段就结束，Tab 恢复为缩进。补全菜单打开时，Tab 先交给它；代码片段结束之前不显示行内建议。
+
+在某个位置里又选中一个代码片段，填完里面的会回到外面的。从第二行起，各行沿用当前行的缩进，除非 `insert_text_mode` 是 `AS_IS`。`${1|one,two|}` 直接插入第一个选项，不弹出菜单；变换（transform）不会生效。这类补全项里要写普通的美元符号，请写成 `\$`。
+
 ## 用键盘打开悬停提示
 
 `ShowHover` 向 `HoverProvider` 查询光标处的信息，打开与鼠标悬停时相同的悬停浮层，让键盘和读屏用户也能看到。和 `ShowCompletions` 一样，它**没有默认快捷键**。
@@ -182,6 +202,88 @@ editor.update(cx, |state, cx| state.show_hover(window, cx));
 ```
 
 浮层不等待鼠标悬停的延迟，锚定在光标所在的单词，或 provider 返回的范围上。按 Escape、编辑、移动光标或失去焦点都会关闭它；发生过这些操作后，迟到的结果会被丢弃。禁用、没有 provider 或处于 IME 预编辑状态的 Editor 不会发出请求。
+
+## 参数提示
+
+在 `Lsp::signature_help_provider` 上设置 `SignatureHelpProvider` 后，Editor 会在光标上方显示光标所在调用的签名，并高亮正在输入的参数。它对应 LSP 的 `textDocument/signatureHelp` 请求。
+
+```rust
+use gpui_kit::component::input::SignatureHelpProvider;
+
+struct Signatures;
+
+impl SignatureHelpProvider for Signatures {
+    fn signature_help(
+        &self,
+        text: &Rope,
+        offset: usize,
+        context: lsp_types::SignatureHelpContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Option<lsp_types::SignatureHelp>>> {
+        // 向语言服务器查询 `offset` 所在的调用。
+    }
+
+    // 选择在输入时自动打开，传入服务器的触发字符和重新触发字符。
+    fn is_signature_help_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
+        new_text == "(" || new_text == ","
+    }
+}
+
+editor.update(cx, |state, _| {
+    state.lsp_mut().signature_help_provider = Some(Rc::new(Signatures));
+});
+```
+
+只有 `is_signature_help_trigger` 返回 true 时，输入才会打开参数提示，默认实现返回 false。也可以用 `ShowSignatureHelp` 或 `show_signature_help` 从键盘打开；和 `ShowHover` 一样，它**没有默认快捷键**。
+
+参数提示打开期间，每次编辑和移动光标都会再次询问 provider，并设置 `is_retrigger`、把当前显示的结果放在 `active_signature_help` 里。结果为 `None` 或没有任何签名时，参数提示关闭，因此由 provider 判断光标是否已经离开调用。按 Escape 或失去焦点也会关闭它；补全菜单打开时，Escape 先关闭菜单。禁用、没有 provider 或处于 IME 预编辑状态的 Editor 不会发出请求。
+
+浮层显示结果中的当前签名，无论参数标签是字符串还是偏移量，都会高亮当前参数；参数和签名的文档按 Markdown 绘制，与悬停提示相同。当前参数序号超出参数个数时不高亮任何参数。当结果包含多个签名时，参数提示打开期间按 ↑ / ↓ 可在签名之间切换，也可以使用 Alt+↑ / Alt+↓ 或浮层箭头触发的 `SignatureHelpPrevious` / `SignatureHelpNext` action。切换只在本地更新显示，不会重新请求 provider。
+
+## 重命名
+
+在 `Lsp::rename_provider` 上设置 `RenameProvider` 后，可以重命名光标处的符号。它对应 LSP 的 `textDocument/rename` 请求。
+
+```rust
+use gpui_kit::component::input::{Rename, RenameProvider};
+
+struct Names;
+
+impl RenameProvider for Names {
+    fn rename(
+        &self,
+        text: &Rope,
+        offset: usize,
+        new_name: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<lsp_types::TextEdit>>> {
+        // 向语言服务器请求重命名 `offset` 处的符号。
+    }
+}
+
+editor.update(cx, |state, _| {
+    state.lsp_mut().rename_provider = Some(Rc::new(Names));
+});
+
+// 和 `ShowHover` 一样，它没有默认快捷键。
+cx.bind_keys([KeyBinding::new("f2", Rename, Some("Input && mode == editor"))]);
+```
+
+`Rename` 或 Editor 状态上的 `rename` 方法会在符号处打开一个输入框，并选中当前名称。按 Enter 会在一个撤销步骤内应用这些编辑，光标停在新名称之后；如果某处编辑改写的内容更多，则停在整段替换内容之后。按 Escape、名称为空或未改变时，输入框关闭，当前文档的文本不变；移走焦点、把光标滚动到可见区域之外、折叠光标所在的行或把光标移出该符号时也是如此。
+
+默认把光标所在的单词当作符号。实现 `prepare_rename`（对应 LSP 的 `textDocument/prepareRename` 请求）可以返回其他范围或其他初始名称。返回 `None`、错误、空范围或不接触光标的范围时，会显示提示而不打开输入框。
+
+`rename` 返回的错误显示在输入框下方，输入框保持打开以便修改名称。编辑相互重叠，或者没有任何一处接触该符号时，会以同样的方式拒绝。文本、名称或 provider 变化之后才到达的结果会被丢弃。
+
+偏移量是 UTF-8 字节，位置中的列按字符计数，因此需要转换语言服务器的 UTF-16 列。Editor 调用 provider 时正在更新，只能在返回的任务中读取或更新它。
+
+返回的编辑只针对当前 Editor 的文本。语言服务器的结果是 `WorkspaceEdit`：先检查其中的 URI、版本和需要的确认，再返回当前文档的编辑。如果重命名还需要修改其他文件，由 provider 在返回的任务中自行应用那些编辑；不支持修改其他文件的 provider 则返回错误。
+
+修改其他文件应当是任务返回前的最后一步，放在所有可能失败或需要等待的操作之后。文本或输入的名称变化、输入框关闭时，任务会被丢弃，因此在文件之间等待的 provider 可能中途停止。由 `set_value` 或尚未完成的 IME 组字改变名称时，任务会继续，但其结果会被丢弃。这两部分不是原子操作：如果文本或名称恰好在此时变化、输入框恰好在此时关闭，或者返回的编辑被拒绝，其他文件已经修改，而当前文档没有。在 Editor 中撤销只会恢复它自己的文档。
+
+禁用、只读、没有 provider 或处于 IME 预编辑状态的 Editor 不会发出请求。没有设置 `set_overlay_action_handler` 的 Editor 也不会，例如单独使用的 `gpui_base` 无样式 `Editor`。
 
 ## 快捷键与矩形列选
 
@@ -207,6 +309,8 @@ Linux 桌面可能在编辑器收到事件之前拦截快捷键。部分桌面�
 ## 搜索
 
 编辑器内置搜索面板。编辑器聚焦时按 `Ctrl-F`（Windows/Linux）或 `Cmd-F`（macOS）打开。`Enter` 跳到下一个匹配，`Shift+Enter` 跳到上一个，`Escape` 关闭面板。
+
+按 `Alt-R`（Windows/Linux）或 `Cmd-Option-R`（macOS），或点击搜索框中的最后一个开关，查询会按 [`regex`](https://docs.rs/regex) crate 的语法作为正则表达式处理。该选项默认关闭。默认情况下，`^` 和 `$` 匹配每一行的开头和结尾。不含任何字符的匹配会被忽略。表达式无效时没有匹配，搜索框会显示为无效状态。替换文本始终按字面处理：`$1` 插入的就是 `$1`。
 
 ```rust
 // 以代码方式打开查找面板
@@ -256,6 +360,15 @@ let matcher = &editor.read(cx).search_session().matcher;
 let label = matcher.label();
 let count = matcher.len();
 let current = matcher.current(); // 没有匹配时为 None
+
+// 改为搜索正则表达式
+editor.update(cx, |state, cx| {
+    state.set_search_regex(true, cx);
+    state.set_search_query(r"fn \w+\(", true, cx);
+});
+
+// 表达式无效时为 true，例如还没有输入完
+let invalid = editor.read(cx).search_session().matcher.is_invalid();
 
 // 替换（编辑器可编辑时）
 editor.update(cx, |state, cx| {

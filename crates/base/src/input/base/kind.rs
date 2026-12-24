@@ -28,7 +28,10 @@ use ropey::Rope;
 
 use super::decorations::DecorationCollections;
 use super::line_decorations::LineDecorationProviders;
-use super::lsp::{ContextMenuContent, HoverDefinition, Inlay, InlineCompletion};
+use super::lsp::{
+    ActiveSnippet, ContextMenuContent, HoverDefinition, Inlay, InlineCompletion, RenameSession,
+    SignatureHelpSession,
+};
 use super::spacers::SpacerProvider;
 use crate::input::{
     GutterDecoration, HighlightStyleResolver, InputEdit, InputHighlighter, LineDecoration,
@@ -51,8 +54,8 @@ pub struct EditorMode;
 pub(crate) mod sealed {
     use super::{Inlay, InputBaseState, InputModeKind, Window};
 
-    /// Also holds the hooks the shared element calls that are not public API,
-    /// since code outside the crate cannot name this trait.
+    /// Also holds the hooks the shared code calls that are not public API, since
+    /// code outside the crate cannot name this trait.
     pub trait Sealed {
         /// Inlay hints to draw between the characters, sorted by offset.
         fn inlay_hints(_state: &InputBaseState<Self>) -> &[Inlay]
@@ -60,6 +63,49 @@ pub(crate) mod sealed {
             Self: InputModeKind,
         {
             &[]
+        }
+
+        /// Goes to the next or previous tab stop of an accepted snippet, when Tab
+        /// or Shift-Tab should.
+        fn move_to_snippet_stop(
+            _state: &mut InputBaseState<Self>,
+            _forward: bool,
+            _cx: &mut gpui::Context<InputBaseState<Self>>,
+        ) -> bool
+        where
+            Self: InputModeKind,
+        {
+            false
+        }
+
+        /// Ends the tab stops of an accepted snippet, when Escape should.
+        fn leave_snippets(
+            _state: &mut InputBaseState<Self>,
+            _cx: &mut gpui::Context<InputBaseState<Self>>,
+        ) -> bool
+        where
+            Self: InputModeKind,
+        {
+            false
+        }
+
+        /// Whether the cursor is in a tab stop that a snippet has in several places.
+        fn is_in_repeated_stop(_state: &mut InputBaseState<Self>) -> bool
+        where
+            Self: InputModeKind,
+        {
+            false
+        }
+
+        /// Gives the other places of the current tab stop the text of the one the
+        /// cursor is in, and puts a cursor in each of them.
+        fn repeat_snippet_stop(
+            _state: &mut InputBaseState<Self>,
+            _window: &mut Window,
+            _cx: &mut gpui::Context<InputBaseState<Self>>,
+        ) where
+            Self: InputModeKind,
+        {
         }
 
         /// Gives soft wrap the width of each inlay hint before layout.
@@ -312,6 +358,16 @@ pub trait InputModeKind: sealed::Sealed + Sized + 'static {
     ) {
     }
 
+    /// Takes the item selected in an open completion menu, when Tab should
+    /// accept it.
+    fn accept_completion_menu(
+        _state: &mut InputBaseState<Self>,
+        _window: &mut Window,
+        _cx: &mut gpui::Context<InputBaseState<Self>>,
+    ) -> bool {
+        false
+    }
+
     /// Takes the pending inline completion, when Tab should accept it.
     fn accept_inline_completion(
         _state: &mut InputBaseState<Self>,
@@ -509,6 +565,10 @@ pub struct EditorExtras {
     pub(crate) inline_completion: InlineCompletion,
     pub(crate) context_menu_content: ContextMenuContent,
     pub(crate) hover_popover: Option<HoverPopoverState>,
+    pub(crate) signature_help: SignatureHelpSession,
+    pub(crate) rename: Option<RenameSession>,
+    /// The snippets being filled in, each inside a stop of the one before it.
+    pub(crate) snippets: Vec<ActiveSnippet>,
     pub(crate) hover_definition: HoverDefinition,
     pub(crate) context_menu_task: Task<anyhow::Result<()>>,
 }
@@ -527,6 +587,9 @@ impl Default for EditorExtras {
             inline_completion: InlineCompletion::default(),
             context_menu_content: ContextMenuContent::default(),
             hover_popover: None,
+            signature_help: SignatureHelpSession::default(),
+            rename: None,
+            snippets: Vec::new(),
             hover_definition: HoverDefinition::default(),
             context_menu_task: Task::ready(Ok(())),
         }

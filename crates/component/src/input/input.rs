@@ -10,6 +10,7 @@ use gpui::{
 use crate::button::{Button, ButtonRounded, ButtonVariants as _};
 use crate::input::clear_button;
 use crate::list::{ListDelegate, ListState};
+use crate::menu::ShowContextMenu;
 use crate::native_menu::NativeMenu;
 use crate::spinner::Spinner;
 use crate::touch_selection::{EditMenuItem, TouchSelectionOverlay};
@@ -732,6 +733,13 @@ impl RenderOnce for Input {
                         .rounded(ButtonRounded::Small)
                         .size(px(14.))
                         .selected(is_folded)
+                        // Icon only: without a name a screen reader says
+                        // "button" for every foldable block in the gutter.
+                        .accessibility_label(if is_folded {
+                            t!("Input.Unfold")
+                        } else {
+                            t!("Input.Fold")
+                        })
                         .into_any_element()
                 })),
             },
@@ -814,6 +822,11 @@ impl RenderOnce for Input {
         // is open, as an HTML `<input list>` is.
         let list_expanded = list_popup.as_ref().map(|popup| popup.is_visible());
         let accessibility_role = match (list_expanded, self.role) {
+            // The editor is the control for an editable field with a list, so
+            // assistive technology reaches its text and popup on one node.
+            (Some(_), RoleOverride::Implicit) if presentation.is_editable() => {
+                Some(Role::EditableComboBox)
+            }
             (Some(_), RoleOverride::Implicit) => Some(Role::ComboBox),
             _ => accessibility_role(
                 is_multi_line,
@@ -919,6 +932,17 @@ impl RenderOnce for Input {
                     sync_focused_input_registry(&state, window, cx);
                 }
             })
+            // Shift+F10 opens the same menu as a right click, at the caret.
+            // A focused prefix or suffix control leaves the key to its own.
+            .on_action({
+                let state = state.clone();
+                move |_: &ShowContextMenu, window, cx| {
+                    let focused = state.presentation(cx).focus_handle().is_focused(window);
+                    if !focused || !state.show_context_menu(window, cx) {
+                        cx.propagate();
+                    }
+                }
+            })
             .when(disabled, |this| {
                 this.capture_any_mouse_down(|_, _, cx| cx.stop_propagation())
             })
@@ -1019,11 +1043,14 @@ impl RenderOnce for Input {
             })
             .when_some(list_popup, |this, popup| popup.attach(this, cx))
             .when_some(paste_handler, |this, handler| {
+                let state = state.clone();
                 this.capture_action(move |_: &gpui_base::input::Paste, window, cx| {
-                    if let Some(clipboard) = cx.read_from_clipboard() {
-                        if handler(&clipboard, window, cx) {
-                            cx.stop_propagation();
-                        }
+                    // The fields in its popovers and search panel paste for themselves.
+                    if state.presentation(cx).focus_handle().is_focused(window)
+                        && let Some(clipboard) = cx.read_from_clipboard()
+                        && handler(&clipboard, window, cx)
+                    {
+                        cx.stop_propagation();
                     }
                 })
             })

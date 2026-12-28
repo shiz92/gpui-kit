@@ -10,7 +10,7 @@ use gpui_kit::test::{ClickOptions, TestAppContextExt, TestSupportExt, TestWindow
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
     InputEvent, KeyDownEvent, KeyUpEvent, Keystroke, LongPressEvent, Menu, MenuItem, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, TestAppContext,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollDelta, TestAppContext,
     TouchPhase, Window, WindowHandle, actions, base::Root, div, point, prelude::*, px, size,
 };
 use std::{cell::Cell, rc::Rc, time::Duration};
@@ -693,6 +693,28 @@ fn a_scrollable_context_menu_opens_on_its_first_item(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+#[gpui_kit::test]
+fn a_menu_bar_title_is_a_menu_item_that_says_whether_it_is_open(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| {
+        GlobalState::global_mut(cx).set_app_menus(vec![Menu::new("File").owned()]);
+    });
+    let (handle, _) = common::open_window(cx, Some(size(px(640.), px(480.))), |_, cx| {
+        cx.new(|cx| CheckedMenuBar {
+            menu_bar: AppMenuBar::new(cx),
+        })
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("menu").role(), Some(Role::MenuItem));
+        assert_eq!(window.find("menu").expanded(), Some(false));
+        window.click("menu", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("menu").expanded(), Some(true));
+    })
+    .unwrap();
+}
+
 /// A context menu whose first command opens a submenu of 48 commands that
 /// shows about five at a time, with `checked` as a toggle that is on.
 struct CheckedSubmenuCommands {
@@ -752,6 +774,50 @@ async fn a_scrollable_context_submenu_opens_on_its_first_item(cx: &mut TestAppCo
     .unwrap();
 }
 
+#[gpui_kit::test]
+fn an_open_menu_bar_menu_survives_a_reload(cx: &mut TestAppContext) {
+    let set_menu = |item: &'static str, cx: &mut App| {
+        let menu = Menu::new("File").items([MenuItem::action(item, Save)]);
+        GlobalState::global_mut(cx).set_app_menus(vec![menu.owned()]);
+    };
+    cx.update(gpui_kit::init);
+    cx.update(|cx| set_menu("Save", cx));
+    let (handle, view) = common::open_window(cx, Some(size(px(640.), px(480.))), |_, cx| {
+        cx.new(|cx| CheckedMenuBar {
+            menu_bar: AppMenuBar::new(cx),
+        })
+    });
+    let menu_bar = view.read_with(cx, |view, _| view.menu_bar.clone());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("menu", cx);
+        window.render_frame(cx);
+
+        set_menu("Save all", cx);
+        menu_bar.update(cx, |menu_bar, cx| menu_bar.reload(cx));
+        window.render_frame(cx);
+        assert!(
+            window
+                .within("popup-menu")
+                .try_find_by_label("Save")
+                .is_some()
+        );
+
+        window.click("menu", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_none());
+        window.click("menu", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .within("popup-menu")
+                .try_find_by_label("Save all")
+                .is_some()
+        );
+    })
+    .unwrap();
+}
+
 /// A menu bar whose only menu has 48 commands, with `checked` as a toggle
 /// that is on. The menu grows past the item count that makes a menu scroll.
 struct CheckedMenuBar {
@@ -798,6 +864,115 @@ fn a_long_menu_bar_menu_opens_on_its_first_item(cx: &mut TestAppContext) {
         assert!(menu.find(0usize).visible(), "{:?}", menu.find(0usize));
         assert!(!menu.find(46usize).visible());
         assert_eq!(menu_item_top(window, 0), top);
+    })
+    .unwrap();
+}
+
+struct FocusedMenuBar {
+    menu_bar: Entity<AppMenuBar>,
+    focus: FocusHandle,
+}
+
+impl Render for FocusedMenuBar {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.menu_bar.clone()).child(
+            div()
+                .track_focus(&self.focus)
+                .on_action(|_: &Save, _, _| {}),
+        )
+    }
+}
+
+#[gpui_kit::test]
+fn a_menu_bar_disables_what_nothing_handles(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| {
+        cx.on_action(|_: &Copy, _| {});
+        let menu = Menu::new("File").items([
+            MenuItem::action("Focused", Save),
+            MenuItem::action("Global", Copy),
+            MenuItem::action("Unhandled", Unavailable),
+        ]);
+        GlobalState::global_mut(cx).set_app_menus(vec![menu.owned()]);
+    });
+    for focused in [true, false] {
+        let (handle, _) = common::open_window(cx, Some(size(px(640.), px(480.))), |window, cx| {
+            cx.new(|cx| {
+                let focus = cx.focus_handle();
+                if focused {
+                    focus.focus(window, cx);
+                }
+                FocusedMenuBar {
+                    menu_bar: AppMenuBar::new(cx),
+                    focus,
+                }
+            })
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("menu", cx);
+            window.render_frame(cx);
+            let menu = window.within("popup-menu");
+            assert_eq!(menu.find_by_label("Focused").disabled(), None);
+            assert_eq!(menu.find_by_label("Global").disabled(), None);
+            assert_eq!(
+                menu.find_by_label("Unhandled").disabled(),
+                focused.then_some(true)
+            );
+        })
+        .unwrap();
+    }
+}
+
+struct TitleBarMenuBar {
+    menu_bar: Entity<AppMenuBar>,
+    focus: FocusHandle,
+}
+
+impl Render for TitleBarMenuBar {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(
+                div()
+                    .on_action(|_: &Save, _, _| {})
+                    .child(self.menu_bar.clone()),
+            )
+            .child(div().track_focus(&self.focus))
+    }
+}
+
+#[gpui_kit::test]
+fn a_menu_bar_item_is_the_same_after_moving_from_another_menu(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| {
+        let menus = ["File", "Edit"].map(|name| {
+            let item = MenuItem::action("Title bar only", Save);
+            Menu::new(name).items([item]).owned()
+        });
+        GlobalState::global_mut(cx).set_app_menus(menus.into());
+    });
+    let (handle, _) = common::open_window(cx, Some(size(px(640.), px(480.))), |window, cx| {
+        cx.new(|cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            TitleBarMenuBar {
+                menu_bar: AppMenuBar::new(cx),
+                focus,
+            }
+        })
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.within(0usize).click("menu", cx);
+        window.render_frame(cx);
+        let item = window.within("popup-menu").find_by_label("Title bar only");
+        assert_eq!(item.disabled(), Some(true), "opened directly");
+
+        window.press("right", cx);
+        window.render_frame(cx);
+        let item = window.within("popup-menu").find_by_label("Title bar only");
+        assert_eq!(item.disabled(), Some(true), "after moving to the next menu");
     })
     .unwrap();
 }
@@ -1672,4 +1847,43 @@ async fn submenus_with_different_widths_choose_the_side_that_fits(cx: &mut TestA
         submenu.center().x > item.right(),
         "narrow submenu {submenu:?} should open right of {item:?}"
     );
+}
+
+#[gpui_kit::test]
+fn a_menu_bar_menu_opens_afresh_after_moving_away(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| {
+        let menus = ["File", "Edit"].map(|name| {
+            Menu::new(name)
+                .items([MenuItem::action("Save", Save)])
+                .owned()
+        });
+        GlobalState::global_mut(cx).set_app_menus(menus.into());
+    });
+    let (handle, _) = common::open_window(cx, Some(size(px(640.), px(480.))), |_, cx| {
+        cx.new(|cx| CheckedMenuBar {
+            menu_bar: AppMenuBar::new(cx),
+        })
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.within(0usize).click("menu", cx);
+        window.render_frame(cx);
+        window.press("down", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.within("popup-menu").find_by_label("Save").selected(),
+            Some(true)
+        );
+
+        window.press("right", cx);
+        window.render_frame(cx);
+        window.press("left", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.within("popup-menu").find_by_label("Save").selected(),
+            Some(false)
+        );
+    })
+    .unwrap();
 }

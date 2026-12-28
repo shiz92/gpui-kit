@@ -526,7 +526,7 @@ impl Element for InlineFlow {
                     width,
                     height,
                     ..
-                } => Some(measure_image_size(
+                } => measure_image_size(
                     ix,
                     source,
                     alt,
@@ -537,7 +537,7 @@ impl Element for InlineFlow {
                     typography.rem_size,
                     window,
                     cx,
-                )),
+                ),
                 MeasureItem::Text { .. } | MeasureItem::Object { .. } => None,
             })
             .collect::<Vec<_>>();
@@ -859,6 +859,10 @@ impl Element for InlineFlow {
                             point(bounds.left(), bounds.top() + selection_bounds.top()),
                             size(bounds.size.width, selection_bounds.size.height),
                         ))
+                        .cursor_bounds(Bounds::new(
+                            flow_origin + selection_bounds.origin,
+                            selection_bounds.size,
+                        ))
                         .paragraph_rows(line_rows[fragment_ix])
                         .paint_origin(flow_origin + origin + point(insets.left, insets.top))
                         .into_any_element();
@@ -1127,7 +1131,7 @@ pub(super) fn intrinsic_width(
                 width,
                 height,
                 ..
-            } => Some(measure_image_size(
+            } => measure_image_size(
                 ix,
                 source,
                 alt,
@@ -1138,7 +1142,7 @@ pub(super) fn intrinsic_width(
                 rem_size,
                 window,
                 cx,
-            )),
+            ),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -1246,18 +1250,27 @@ fn layout_measured_flow(
     // `max-width: 100%` narrows an `<img>`; text objects
     // already fit above. The measured sizes stay cached: this makes a
     // per-layout copy, as `fit_text` does for objects.
-    let image_sizes = image_sizes
+    let image_sizes = items
         .iter()
-        .map(|image_size| {
-            image_size.map(|mut size| {
-                if let Some(wrap_width) = wrap_width
-                    && size.width > wrap_width
-                {
-                    size.height *= wrap_width / size.width;
-                    size.width = wrap_width;
+        .zip(image_sizes)
+        .map(|(item, measured)| {
+            let MeasureItem::Image { width, height, .. } = item else {
+                return None;
+            };
+            let width = match *width {
+                Some(DefiniteLength::Fraction(fraction)) => {
+                    wrap_width.map(|wrap_width| (wrap_width * fraction).into())
                 }
-                size
-            })
+                width => width,
+            };
+            let mut size = image_size(width, *height, *measured, line_height, rem_size);
+            if let Some(wrap_width) = wrap_width
+                && size.width > wrap_width
+            {
+                size.height *= wrap_width / size.width;
+                size.width = wrap_width;
+            }
+            Some(size)
         })
         .collect::<Vec<_>>();
     let line_ranges = line_ranges(
@@ -1581,7 +1594,15 @@ fn code_background(
         .iter()
         .map(|run| {
             let font = window.text_system().resolve_font(&run.font);
-            window.text_system().cap_height(font, font_size)
+            let cap_height = window.text_system().cap_height(font, font_size);
+            if cap_height > Pixels::ZERO {
+                cap_height
+            } else {
+                // Not every font states one (`sCapHeight` came with version 2
+                // of the `OS/2` table, DejaVu Sans Mono has version 1): the
+                // height of capitals in most fonts.
+                font_size * 0.7
+            }
         })
         .fold(Pixels::ZERO, Pixels::max);
     let vertical_padding = font_size * 0.125 + shaped_line.descent / 2.;
@@ -2497,24 +2518,22 @@ fn measure_image_size(
     rem_size: Pixels,
     window: &mut Window,
     cx: &mut App,
-) -> Size<Pixels> {
-    let intrinsic = if width.is_some() && height.is_some() {
-        IntrinsicImage::Pending
-    } else {
-        intrinsic_image_size(ix, source, width, height, window, cx)
-    };
-    match intrinsic {
+) -> Option<Size<Pixels>> {
+    if width.is_some() && height.is_some() {
+        return None;
+    }
+    match intrinsic_image_size(ix, source, width, height, window, cx) {
         // Like a browser, an image that cannot be had and has no size of its
         // own takes the room of its broken image icon and alt text.
-        IntrinsicImage::Failed if width.is_none() && height.is_none() => {
-            broken_image_size(alt, text_style, line_height, rem_size, window)
-        }
-        IntrinsicImage::Loaded(size) => {
-            image_size(width, height, Some(size), line_height, rem_size)
-        }
-        IntrinsicImage::Pending | IntrinsicImage::Failed => {
-            image_size(width, height, None, line_height, rem_size)
-        }
+        IntrinsicImage::Failed if width.is_none() && height.is_none() => Some(broken_image_size(
+            alt,
+            text_style,
+            line_height,
+            rem_size,
+            window,
+        )),
+        IntrinsicImage::Loaded(size) => Some(size),
+        IntrinsicImage::Pending | IntrinsicImage::Failed => None,
     }
 }
 
@@ -3072,18 +3091,20 @@ mod tests {
                             font_size: AbsoluteLength::Pixels(px(10.)),
                             ..Default::default()
                         };
-                        measured.set(Some(measure_image_size(
+                        let (line_height, rem_size) = (px(20.), px(16.));
+                        let image = measure_image_size(
                             0,
                             &source,
                             &alt,
                             width,
                             None,
                             &style,
-                            px(20.),
-                            px(16.),
+                            line_height,
+                            rem_size,
                             window,
                             cx,
-                        )));
+                        );
+                        measured.set(Some(image_size(width, None, image, line_height, rem_size)));
                     },
                     |_, _, _, _| {},
                 )
@@ -3251,6 +3272,45 @@ mod tests {
             layout.size.width,
             px(100.)
         );
+    }
+
+    #[test]
+    fn inline_image_width_in_percent_is_of_the_wrap_width() {
+        use super::super::inline::test_fonts::{BODY, WideMonoTextSystem};
+        use gpui::{AbsoluteLength, Empty, TestApp};
+
+        let mut app = TestApp::with_text_system(Arc::new(WideMonoTextSystem));
+        let mut window = app.open_window(|_, _| Empty);
+        let style = TextStyle {
+            font_family: BODY.into(),
+            font_size: AbsoluteLength::Pixels(px(10.)),
+            line_height: px(20.).into(),
+            ..Default::default()
+        };
+        let loaded = Some(size(px(200.), px(50.)));
+
+        for (percent, measured, expected) in [
+            (0.25, loaded, size(px(100.), px(25.))),
+            (1., loaded, size(px(400.), px(100.))),
+            (0.25, None, size(px(100.), px(20.))),
+        ] {
+            let items = vec![MeasureItem::Image {
+                source: SharedUri::from("https://example.com/photo.png").into(),
+                alt: SharedString::default(),
+                width: Some(relative(percent)),
+                height: None,
+                vertical_align: VerticalAlign::default(),
+            }];
+            let layout = window.update(|_, window, cx| {
+                layout_flow(&items, &[measured], &style, Some(px(400.)), window, cx)
+            });
+
+            let image = layout.fragments.iter().find_map(|fragment| match fragment {
+                PositionedFragment::Image { size, .. } => Some(*size),
+                _ => None,
+            });
+            assert_eq!(image, Some(expected));
+        }
     }
 
     /// An inline image sits on the text baseline by default, as in browsers,
@@ -4220,6 +4280,58 @@ mod tests {
                 assert_eq!(reconstructed, "before code after");
             });
         }
+    }
+
+    #[test]
+    fn inline_code_box_covers_the_text_of_a_font_without_a_capital_height() {
+        use super::super::inline::test_fonts::{
+            BODY, WideMonoTextSystem, inline_code_layout_highlight, with_cap_height,
+        };
+        use gpui::{Empty, HighlightStyle, TestApp};
+
+        let font_size = px(20.);
+        let code_box = |cap_height: f32| {
+            with_cap_height(cap_height, || {
+                let mut app = TestApp::with_text_system(Arc::new(WideMonoTextSystem));
+                let mut window = app.open_window(|_, _| Empty);
+                let style = TextStyle {
+                    font_family: BODY.into(),
+                    font_size: AbsoluteLength::Pixels(font_size),
+                    ..Default::default()
+                };
+                let items = vec![MeasureItem::Text {
+                    text: "a code z".into(),
+                    links: Arc::default(),
+                    highlights: Arc::from([(
+                        2..6,
+                        inline_code_layout_highlight(HighlightStyle::default(), None),
+                    )]),
+                }];
+                window.update(|_, window, cx| {
+                    layout_flow(&items, &[None], &style, None, window, cx)
+                        .fragments
+                        .iter()
+                        .find_map(|fragment| match fragment {
+                            PositionedFragment::Text {
+                                code_background, ..
+                            } => code_background.as_ref().map(|code| code.bounds),
+                            _ => None,
+                        })
+                        .expect("code box")
+                })
+            })
+        };
+
+        // A stated height is used as it is.
+        let stated = code_box(700.);
+        assert_eq!(
+            stated.size.height - code_box(500.).size.height,
+            font_size * 0.2
+        );
+        // Without one the box is as tall as with a usual one, not a strip
+        // along the baseline.
+        assert!(stated.size.height > font_size * 0.7);
+        assert_eq!(code_box(0.), stated);
     }
 
     #[test]

@@ -191,6 +191,8 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("ctrl-h", Backspace, Some(CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("ctrl-backspace", Backspace, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-d", Delete, Some(CONTEXT)),
         KeyBinding::new("delete", Delete, Some(CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("shift-delete", Delete, Some(CONTEXT)),
@@ -240,7 +242,11 @@ pub(crate) fn init(cx: &mut App) {
             Some(CONTEXT),
         ),
         KeyBinding::new("escape", Escape, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-p", MoveUp, Some(CONTEXT)),
         KeyBinding::new("up", MoveUp, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-n", MoveDown, Some(CONTEXT)),
         KeyBinding::new("down", MoveDown, Some(CONTEXT)),
         KeyBinding::new("alt-up", SignatureHelpPrevious, Some(CONTEXT)),
         KeyBinding::new("alt-down", SignatureHelpNext, Some(CONTEXT)),
@@ -366,6 +372,9 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("ctrl-z", Undo, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-y", Redo, Some(CONTEXT)),
+        // GTK, and most editors on Windows and Linux, redo with Ctrl+Shift+Z.
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-z", Redo, Some(CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-.", ToggleCodeActions, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
@@ -630,6 +639,10 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) accessibility: Option<InputAccessibility>,
     /// The multi-line text runs of the last frame, reused while their lines are unchanged.
     pub(super) a11y_text_cache: Option<super::a11y_text::A11yTextCache>,
+    /// The text runs each render gave to an assistive client.
+    #[cfg(test)]
+    pub(super) a11y_given_runs:
+        std::cell::RefCell<Vec<Rc<Cell<Option<super::a11y_text::GivenRuns>>>>>,
     /// What paints in place of Base's editor scrollbar, when a consumer
     /// supplies its own.
     pub(super) scrollbar_renderer: Option<crate::input::EditorScrollbarRenderer>,
@@ -891,7 +904,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// cache after width or font changes; consume that count on a subsequent
     /// render, or use [`Self::prewrap`] to prepare it before the first layout.
     ///
-    /// After a wrap width change, layout wraps the lines on screen at once and
+    /// After a wrap width or font change, layout wraps the lines on screen at once and
     /// the others over the next frames. Until a line is wrapped, its rows are
     /// an estimate, so the counts can change on the frames that follow, each
     /// time with a new [`DisplayMap::version`]. An auto-grow input wraps every
@@ -1210,6 +1223,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             fold_background: None,
             accessibility: None,
             a11y_text_cache: None,
+            #[cfg(test)]
+            a11y_given_runs: Default::default(),
             scrollbar_renderer: None,
             diagnostic_popover: None,
             spelling: None,
@@ -5670,31 +5685,26 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
-    /// Replace each of the ascending `ranges` with `new_text` as one undo step.
+    /// Replace each range of the ascending `edits` with its text as one undo step.
+    /// The texts are inserted as they are, see [`Self::normalize_input`].
     ///
     /// The text between them is not part of the edit, so the folds there stay
     /// closed. The cursor stays where it is in the text, after the replacement if
     /// it was inside of one.
     pub(crate) fn replace_ranges_in_place(
         &mut self,
-        ranges: &[Range<usize>],
-        new_text: &str,
+        edits: Vec<(Range<usize>, String)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let new_text = self.normalize_input(new_text).into_owned();
         self.selections.remove_all_but_active();
         let selection_before = *self.active_selection();
         let mut cursor = self.cursor();
-        for range in ranges.iter().rev() {
+        for (range, new_text) in edits.iter().rev() {
             if range.start < cursor {
                 cursor = cursor.max(range.end) - range.len() + new_text.len();
             }
         }
-        let edits: Vec<_> = ranges
-            .iter()
-            .map(|range| (range.clone(), new_text.clone()))
-            .collect();
         self.undo_manager.set_pending_intent(EditIntent::Atomic);
         self.replace_text_in_ranges(&edits, window, cx);
 
@@ -6516,18 +6526,44 @@ impl<M: InputModeKind> InputBaseState<M> {
             .projected_editor_style
             .resolved(&crate::Theme::global(cx).tokens);
         let entity = cx.entity();
+        // A single-line editor inside a select root is that root's control:
+        // it takes the combo box role, expanded state and activation. An
+        // editor with a list of its own already is a combo box and keeps it.
+        let trigger = crate::select::editable_trigger()
+            .filter(|trigger| {
+                !trigger.disabled()
+                    && self.is_editable()
+                    && self.accessibility.as_ref().is_some_and(|accessibility| {
+                        accessibility.expanded.is_none()
+                            && accessibility.role != Some(gpui::Role::MultilineTextInput)
+                    })
+            })
+            .filter(|trigger| trigger.claim());
+        // Without a role there is no node to hold the text.
+        let has_node = trigger.is_some()
+            || self
+                .accessibility
+                .as_ref()
+                .is_some_and(|accessibility| accessibility.role.is_some());
         let expose_full_text = self.exposes_full_accessibility_text();
         let exposed_text = self
             .accessibility
             .as_ref()
             .is_some_and(|accessibility| {
-                expose_full_text
+                has_node
+                    && expose_full_text
                     && accessibility.value_exposed
                     && !self.masked
                     && (window.is_a11y_active() || cfg!(feature = "test-support"))
             })
             .then(|| self.text.to_string());
-        let text_runs = self.accessibility_text_runs(exposed_text.as_deref(), window);
+        let text_runs = if has_node {
+            self.accessibility_text_runs(exposed_text.as_deref(), window)
+        } else {
+            // Nor one to hold the runs an earlier role left.
+            self.a11y_text_cache = None;
+            None
+        };
         if self._pending_update {
             self.mode.update_highlighter::<M>(
                 super::mode::HighlighterUpdate {
@@ -6547,19 +6583,6 @@ impl<M: InputModeKind> InputBaseState<M> {
             self._pending_update = false;
         }
 
-        // A single-line editor inside a select root is that root's control:
-        // it takes the combo box role, expanded state and activation. An
-        // editor with a list of its own already is a combo box and keeps it.
-        let trigger = crate::select::editable_trigger()
-            .filter(|trigger| {
-                !trigger.disabled()
-                    && self.is_editable()
-                    && self.accessibility.as_ref().is_some_and(|accessibility| {
-                        accessibility.expanded.is_none()
-                            && accessibility.role != Some(gpui::Role::MultilineTextInput)
-                    })
-            })
-            .filter(|trigger| trigger.claim());
         let has_label = self
             .accessibility
             .as_ref()
@@ -6588,7 +6611,32 @@ impl<M: InputModeKind> InputBaseState<M> {
                     })
                     .when_some(exposed_text, |this, text| this.aria_value(text))
                     .when_some(text_runs, |this, runs| {
-                        this.a11y_synthetic_children(move |builder| runs.push(builder))
+                        // Each view of the input answers for the runs it gave itself.
+                        let given = Rc::new(Cell::new(None));
+                        #[cfg(test)]
+                        self.a11y_given_runs.borrow_mut().push(given.clone());
+                        let revision = self.document_revision;
+                        this.a11y_synthetic_children({
+                            let given = given.clone();
+                            move |builder| {
+                                let first_node = runs.push(builder);
+                                given.set(Some(runs.given(first_node, revision)))
+                            }
+                        })
+                        .on_a11y_action(
+                            gpui::AccessibleAction::SetTextSelection,
+                            {
+                                let entity = entity.clone();
+                                move |data, _, cx| {
+                                    let given = given.get();
+                                    entity.update(cx, |state, cx| {
+                                        state.handle_accessibility_set_text_selection(
+                                            data, given, cx,
+                                        )
+                                    });
+                                }
+                            },
+                        )
                     })
                     .on_a11y_action(gpui::AccessibleAction::Focus, {
                         let entity = entity.clone();
@@ -7224,6 +7272,34 @@ mod tests {
                 });
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn redo_answers_both_platform_shortcuts(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let input_view = InputView::build(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| state.focus(window, cx));
+            window.draw(cx).clear(cx);
+        });
+
+        #[cfg(target_os = "macos")]
+        let (undo, redos) = ("cmd-z", ["cmd-shift-z"]);
+        #[cfg(not(target_os = "macos"))]
+        let (undo, redos) = ("ctrl-z", ["ctrl-y", "ctrl-shift-z"]);
+        cx.simulate_input("a");
+        for redo in redos {
+            cx.simulate_keystrokes(undo);
+            assert_eq!(input.read_with(&cx, |state, _| state.value()), "");
+            cx.simulate_keystrokes(redo);
+            assert_eq!(
+                input.read_with(&cx, |state, _| state.value()),
+                "a",
+                "{redo} redoes"
+            );
+        }
     }
 
     #[gpui::test]
@@ -9682,7 +9758,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_regex_search_replaces_each_match_once_with_literal_text(cx: &mut TestAppContext) {
+    fn test_regex_search_replaces_each_match_once(cx: &mut TestAppContext) {
         let input_view = InputView::<EditorMode>::new(cx);
         let input = input_view.input;
         let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
@@ -9692,27 +9768,174 @@ mod tests {
                 state.set_value("a1 b2 a3", window, cx);
                 state.set_search_query(r"([a-z])\d", true, cx);
                 state.set_search_regex(true, cx);
-                // The replacement holds a match of its own, which is not
-                // replaced again.
-                for (ix, step) in ["$1 c0 b2 a3", "$1 c0 $1 c0 a3", "$1 c0 $1 c0 $1 c0"]
-                    .into_iter()
-                    .enumerate()
-                {
+                // The replacement is a match of its own, which is not replaced
+                // again. It is shorter than its template, and the next match is
+                // still found right after it.
+                for (ix, step) in ["a0 b2 a3", "a0 b0 a3", "a0 b0 a0"].into_iter().enumerate() {
                     assert_eq!(state.search_session().matcher.current(), Some(ix));
-                    assert!(state.replace_current_search_match("$1 c0", window, cx));
+                    assert!(state.replace_current_search_match("${1}0", window, cx));
                     assert_eq!(state.text().to_string(), step);
                 }
 
                 state.set_value("one\r\n\r\ntwo\r\n", window, cx);
                 state.set_search_query("^.*$", true, cx);
-                assert_eq!(state.replace_all_search_matches("$0", window, cx), 2);
-                assert_eq!(state.text().to_string(), "$0\r\n\r\n$0\r\n");
+                assert_eq!(state.replace_all_search_matches("<$0>", window, cx), 2);
+                assert_eq!(state.text().to_string(), "<one>\r\n\r\n<two>\r\n");
 
                 // A pattern that matches no characters has nothing to replace.
                 state.set_search_query("^", true, cx);
                 assert!(!state.replace_current_search_match("> ", window, cx));
                 assert_eq!(state.replace_all_search_matches("> ", window, cx), 0);
-                assert_eq!(state.text().to_string(), "$0\r\n\r\n$0\r\n");
+                assert_eq!(state.text().to_string(), "<one>\r\n\r\n<two>\r\n");
+            });
+        });
+    }
+
+    /// Replace the matches one by one and then all at once, which have to agree.
+    fn check_replacement<M: InputModeKind>(
+        state: &mut InputBaseState<M>,
+        (text, query, replacement, expected): (&str, &str, &str, &str),
+        window: &mut Window,
+        cx: &mut Context<InputBaseState<M>>,
+    ) {
+        state.set_value(text, window, cx);
+        state.set_search_query(query, false, cx);
+        let count = state.search_session().matcher.len();
+        assert!(count > 0, "{query}");
+        for _ in 0..count {
+            assert!(state.replace_current_search_match(replacement, window, cx));
+        }
+        assert_eq!(state.text().to_string(), expected, "{query} one by one");
+
+        state.set_value(text, window, cx);
+        assert_eq!(
+            state.replace_all_search_matches(replacement, window, cx),
+            count
+        );
+        assert_eq!(state.text().to_string(), expected, "{query} all at once");
+    }
+
+    #[gpui::test]
+    fn test_regex_replacement_expands_capture_groups(cx: &mut TestAppContext) {
+        let input_view = InputView::<EditorMode>::new(cx);
+        let input = input_view.input;
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_search_regex(true, cx);
+                for case in [
+                    ("a=1 b=2", r"(\w)=(\d)", "$2=$1", "1=a 2=b"),
+                    ("a=1 b=2", r"(?<key>\w)=(?<n>\d)", "$n=${key}s", "1=as 2=bs"),
+                    ("a=1 b=2", r"\w=\d", "[$0]", "[a=1] [b=2]"),
+                    // A group that is not in the pattern or not in the match is
+                    // empty.
+                    ("a b", "(a)|(b)", "<$1$2$3$no>", "<a> <b>"),
+                    ("a b", "(a)|(b)", "<$1|$2>", "<a|> <|b>"),
+                    // A number ends at the last digit that still names a group.
+                    ("a=1 b=2", r"(\w)=(\d)", "$1_$2", "a_1 b_2"),
+                    ("a=1 b=2", r"(\w)=(\d)", "$12$20", "a210 b220"),
+                    ("a b", "(a|b)", "$1st ${1}st", "ast ast bst bst"),
+                    ("a b", "(a|b)", "$$1_ $$$1_", "$1_ $a_ $1_ $b_"),
+                    ("a b", "(a|b)", "$$1 $ $$$1", "$1 $ $a $1 $ $b"),
+                    // The groups depend on the text around the match.
+                    (
+                        "xcatx cat",
+                        r"\B(cat)\B|(cat)",
+                        "<$1|$2>",
+                        "x<cat|>x <|cat>",
+                    ),
+                    ("aa\naa", "^(a)|(a)", "<$1|$2>", "<a|><|a>\n<a|><|a>"),
+                    ("aa\naa", "(a)$|(a)", "<$1|$2>", "<|a><a|>\n<|a><a|>"),
+                    ("one\r\ntwo\r\n", r"^(\w)(\w+)$", "$2$1", "neo\r\nwot\r\n"),
+                    ("one\r\ntwo", r"(\w+)(\s+)(\w+)", "$3$2$1", "two\r\none"),
+                    (
+                        "clé=été 键=値🦀",
+                        r"(\w+)=(\w+)",
+                        "$2=$1",
+                        "été=clé 値=键🦀",
+                    ),
+                ] {
+                    check_replacement(state, case, window, cx);
+                }
+
+                // The bounds of a whole word do not shift the group numbers.
+                state.set_search_whole_word(true, cx);
+                let case = ("cat cats", "(cat)(s)?", "$2-$1", "-cat s-cat");
+                check_replacement(state, case, window, cx);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_regex_replacement_expands_capture_groups_in_one_line(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state);
+        let input = input_view.input;
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_search_regex(true, cx);
+                let case = ("é=1 bb=22", r"(\w+)=(\d+)", "$2=$1$1", "1=éé 22=bbbb");
+                check_replacement(state, case, window, cx);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_literal_search_inserts_the_replacement_as_typed(cx: &mut TestAppContext) {
+        let input_view = InputView::<EditorMode>::new(cx);
+        let input = input_view.input;
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                let case = (
+                    "(a) (a)",
+                    "(a)",
+                    "$0 $1 ${1} $$",
+                    "$0 $1 ${1} $$ $0 $1 ${1} $$",
+                );
+                check_replacement(state, case, window, cx);
+
+                // Turning the option off ends the expansion.
+                state.set_search_regex(true, cx);
+                check_replacement(state, ("a a", "(a)", "$1$1", "aa aa"), window, cx);
+                state.set_search_regex(false, cx);
+                check_replacement(state, case, window, cx);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_regex_replace_all_is_one_undo_step_and_keeps_the_cursor(cx: &mut TestAppContext) {
+        let input_view = InputView::<EditorMode>::new(cx);
+        let input = input_view.input;
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                // One replacement is longer than its match and one is shorter.
+                let text = "a=1\nb=22222\nlast";
+                let replaced = "aaaa1\nbbbb2\nlast";
+                state.set_value(text, window, cx);
+                let last = text.find("last").unwrap();
+                state.set_selected_range(last..last, cx);
+
+                state.set_search_regex(true, cx);
+                state.set_search_query(r"(\w)=(\d)\d*", true, cx);
+                assert_eq!(
+                    state.replace_all_search_matches("$1$1$1$1$2", window, cx),
+                    2
+                );
+                assert_eq!(state.text().to_string(), replaced);
+                let last = replaced.find("last").unwrap();
+                assert_eq!(state.selected_range(), last..last);
+
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.text().to_string(), text);
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.text().to_string(), replaced);
             });
         });
     }
@@ -14782,6 +15005,10 @@ mod tests {
         assert_cursors(&mut cx, &view.input, "ab|c\nde");
         cx.simulate_keystrokes("ctrl-b");
         assert_cursors(&mut cx, &view.input, "a|bc\nde");
+        cx.simulate_keystrokes("ctrl-n");
+        assert_cursors(&mut cx, &view.input, "abc\nd|e");
+        cx.simulate_keystrokes("ctrl-p");
+        assert_cursors(&mut cx, &view.input, "a|bc\nde");
         cx.simulate_keystrokes("ctrl-h");
         assert_cursors(&mut cx, &view.input, "|bc\nde");
         cx.simulate_keystrokes("ctrl-f ctrl-k");
@@ -14793,6 +15020,8 @@ mod tests {
             .update(&mut cx, |state, cx| state.set_selected_range(0..2, cx));
         cx.simulate_keystrokes("ctrl-k");
         assert_cursors(&mut cx, &view.input, "|e");
+        cx.simulate_keystrokes("ctrl-d");
+        assert_cursors(&mut cx, &view.input, "|");
     }
 
     /// `on_mac` where Up and Down go on to the document edges, `elsewhere` where the caret stays put.
@@ -18002,6 +18231,18 @@ mod tests {
                 state.last_layout.as_ref().unwrap().lines[0].align,
                 TextAlign::Right
             );
+        });
+    }
+
+    /// A single line draws each line break of its placeholder as one space.
+    #[gpui::test]
+    fn test_single_line_placeholder_with_line_breaks(cx: &mut TestAppContext) {
+        let view = InputView::build(cx, |state| state.placeholder("Name\nor\r\nnumber"));
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let layout = view.input.read(cx).last_layout.as_ref().unwrap();
+            assert_eq!(layout.lines[0].wrapped_lines[0].text, "Name or number");
         });
     }
 
